@@ -58,6 +58,7 @@ from sqlalchemy import (
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import contains_eager, defer, joinedload, load_only, make_transient, selectinload
 from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql import expression
 
 from airflow import settings
@@ -5464,7 +5465,7 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     # Issue SQL/finish "Unit of Work", but let @provide_session
                     # commit (or if passed a session, let caller decide when to commit
                     session.flush()
-                except OperationalError:
+                except (DBAPIError, StaleDataError):
                     session.rollback()
                     raise
 

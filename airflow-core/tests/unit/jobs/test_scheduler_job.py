@@ -47,6 +47,7 @@ from sqlalchemy import Delete, delete, event as sa_event, false, func, inspect, 
 from sqlalchemy.dialects import mysql
 from sqlalchemy.exc import IntegrityError, InvalidRequestError, OperationalError
 from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql import Subquery, visitors
 
 from airflow import settings
@@ -6227,6 +6228,53 @@ class TestSchedulerJob:
 
         ti2 = dr2.get_task_instance(task_id=op1.task_id, session=session)
         assert ti2.state == State.NONE, "Tasks run by Backfill Jobs should be treated the same"
+
+    @pytest.mark.parametrize("error", [IntegrityError, StaleDataError])
+    def test_adopt_or_reset_orphaned_tasks_rolls_back_before_retrying(self, dag_maker, session, error):
+        """A failed flush leaves the session unusable until it is rolled back, whatever the error."""
+        with dag_maker("test_adopt_or_reset_orphaned_tasks_rolls_back_before_retrying", session=session):
+            EmptyOperator(task_id="op1")
+
+        dead_scheduler_job = Job()
+        session.add(dead_scheduler_job)
+        session.flush()
+
+        dr = dag_maker.create_dagrun(run_type=DagRunType.SCHEDULED)
+        ti = dr.get_task_instance(task_id="op1", session=session)
+        ti.state = State.QUEUED
+        ti.queued_by_job_id = dead_scheduler_job.id
+        session.commit()
+
+        reset_orphaned_attempts = TaskInstance._reset_orphaned_attempts
+        flush_errors = []
+
+        def fail_first_flush(tis, *, session):
+            if not flush_errors:
+                try:
+                    if error is IntegrityError:
+                        session.add_all(Pool(pool="dup", slots=1, include_deferred=False) for _ in range(2))
+                    else:
+                        job = Job()
+                        session.add(job)
+                        session.flush()
+                        session.execute(
+                            delete(Job).where(Job.id == job.id).execution_options(synchronize_session=False)
+                        )
+                        job.hostname = "changed"
+                    session.flush()
+                except Exception as e:
+                    flush_errors.append(type(e))
+                    raise
+            reset_orphaned_attempts(tis, session=session)
+
+        self.job_runner = SchedulerJobRunner(job=Job(), num_runs=0)
+        with mock.patch.object(
+            TaskInstance, "_reset_orphaned_attempts", autospec=True, side_effect=fail_first_flush
+        ):
+            assert self.job_runner.adopt_or_reset_orphaned_tasks(session=session) == 1
+
+        assert flush_errors == [error]
+        assert dr.get_task_instance(task_id="op1", session=session).state is None
 
     def test_adopt_or_reset_orphaned_tasks_loads_state_for_reset_logging(
         self, dag_maker, session, mock_executor
